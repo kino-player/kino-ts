@@ -1,0 +1,7 @@
+name: kino-ts
+version: 0.1.0
+description: Pure-Crystal MPEG-TS (ISO/IEC 13818-1) container demuxer and muxer over IO streams
+crystal: ">= 1.19.1"
+license: MIT
+authors:
+  - Stephen Belanger <admin@stephenbelanger.com>
