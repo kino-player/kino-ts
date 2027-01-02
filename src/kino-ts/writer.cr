@@ -22,6 +22,15 @@ module Kino::TS
     @arrival_timestamp : Int64? = nil
     @m2ts_buf = Bytes.new(M2TS_PACKET_SIZE)
 
+    # Opens a `Kino::TS::Writer`, yields it to the block, and flushes it on
+    # normal completion. Returns the block's value.
+    def self.open(*args, **kwargs, &)
+      writer = new(*args, **kwargs)
+      result = yield writer
+      writer.flush
+      result
+    end
+
     def initialize(
       @io : IO,
       @program_number : UInt16 = 1_u16,

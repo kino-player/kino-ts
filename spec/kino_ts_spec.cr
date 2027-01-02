@@ -750,4 +750,22 @@ describe Kino::TS do
       pmt.tracks.first.media_type.should eq(Kino::TS::MediaType::Audio)
     end
   end
+
+  describe "Writer.open" do
+    it "flushes on normal completion, returns the block value, and produces readable TS output" do
+      io = IO::Memory.new
+      result = Kino::TS::Writer.open(io) do |writer|
+        pid = writer.add_track(Kino::TS::StreamType::H264)
+        writer.write_packet(pid, Bytes[0x00, 0x00, 0x00, 0x01, 0x65, 0x88], pts: 90_000_i64, keyframe: true)
+        :ts_ok
+      end
+      result.should eq(:ts_ok)
+      (io.bytesize % 188).should eq(0)
+
+      io.rewind
+      reader = Kino::TS::Reader.new(io)
+      pkt = reader.read_packet.not_nil!
+      pkt.data.should eq(Bytes[0x00, 0x00, 0x00, 0x01, 0x65, 0x88])
+    end
+  end
 end
