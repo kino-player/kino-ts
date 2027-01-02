@@ -304,12 +304,161 @@ describe Kino::TS do
     end
   end
 
+  describe "M2TS (192-byte Blu-ray BDAV) muxing" do
+    it "defaults to 188-byte MPEG-TS when m2ts is omitted" do
+      io = IO::Memory.new
+      writer = Kino::TS::Writer.new(io)
+      writer.m2ts?.should be_false
+      writer.packet_size.should eq(188)
+    end
+
+    it "muxes 192-byte M2TS packets with monotonic 30-bit 27 MHz TP_extra_header and round-trips through Reader" do
+      io = IO::Memory.new
+      writer = Kino::TS::Writer.new(io, pat_pmt_interval: 10, m2ts: true)
+      writer.m2ts?.should be_true
+      writer.packet_size.should eq(192)
+
+      v_pid = writer.add_track(Kino::TS::StreamType::H264)
+      a_pid = writer.add_track(Kino::TS::StreamType::AAC, language: "eng")
+
+      video_frame_1 = Bytes.new(500) { |i| (i & 0xFF).to_u8 }
+      video_frame_2 = Bytes.new(120) { |i| ((i + 7) & 0xFF).to_u8 }
+      video_frame_3 = Bytes.new(183) { |i| ((i + 13) & 0xFF).to_u8 }
+      audio_frame_1 = Bytes.new(64) { |i| ((i * 3) & 0xFF).to_u8 }
+      audio_frame_2 = Bytes.new(250) { |i| ((i * 5) & 0xFF).to_u8 }
+
+      writer.write_packet(v_pid, video_frame_1, pts: 90_000_i64, dts: 90_000_i64, keyframe: true)
+      writer.write_packet(a_pid, audio_frame_1, pts: 90_000_i64)
+      writer.write_packet(v_pid, video_frame_2, pts: 96_000_i64, dts: 93_000_i64, keyframe: false)
+      writer.write_packet(a_pid, audio_frame_2, pts: 92_160_i64)
+      writer.write_packet(v_pid, video_frame_3, pts: 99_000_i64, dts: 96_000_i64, keyframe: false)
+      writer.flush
+
+      raw = io.to_slice
+      (raw.size % 192).should eq(0)
+      packet_count = raw.size // 192
+      packet_count.should eq(writer.packets_written)
+      packet_count.should be > 5
+
+      prev_ts : UInt32? = nil
+      packet_count.times do |k|
+        base = k * 192
+        raw[base + 4].should eq(0x47_u8)
+
+        tp_extra = IO::ByteFormat::BigEndian.decode(UInt32, raw[base, 4])
+        # Top 2 bits: copy_permission_indicator must be 0
+        (tp_extra >> 30).should eq(0_u32)
+
+        arrival_ts = tp_extra & 0x3FFF_FFFF_u32
+        if prev = prev_ts
+          arrival_ts.should be > prev
+        end
+        prev_ts = arrival_ts
+      end
+
+      # Round-trip through Kino::TS::Reader
+      io.rewind
+      reader = Kino::TS::Reader.new(io)
+      reader.m2ts?.should be_true
+      reader.packet_size.should eq(192)
+      reader.tracks.size.should eq(2)
+      reader.first_video_track.not_nil!.pid.should eq(v_pid)
+      reader.first_video_track.not_nil!.codec.should eq("h264")
+      reader.first_audio_track.not_nil!.pid.should eq(a_pid)
+      reader.first_audio_track.not_nil!.codec.should eq("aac")
+      reader.first_audio_track.not_nil!.language.should eq("eng")
+
+      packets = [] of Kino::TS::Packet
+      reader.each_packet { |pkt| packets << pkt }
+
+      video_pkts = packets.select { |p| p.pid == v_pid }
+      audio_pkts = packets.select { |p| p.pid == a_pid }
+
+      video_pkts.size.should eq(3)
+      audio_pkts.size.should eq(2)
+
+      video_pkts[0].data.should eq(video_frame_1)
+      video_pkts[0].pts.should eq(90_000_i64)
+      video_pkts[0].dts.should eq(90_000_i64)
+      video_pkts[0].keyframe?.should be_true
+      video_pkts[0].pcr.should eq(90_000_i64 * 300_i64)
+
+      video_pkts[1].data.should eq(video_frame_2)
+      video_pkts[1].pts.should eq(96_000_i64)
+      video_pkts[1].dts.should eq(93_000_i64)
+      video_pkts[1].keyframe?.should be_false
+
+      video_pkts[2].data.should eq(video_frame_3)
+      video_pkts[2].pts.should eq(99_000_i64)
+      video_pkts[2].dts.should eq(96_000_i64)
+
+      audio_pkts[0].data.should eq(audio_frame_1)
+      audio_pkts[0].pts.should eq(90_000_i64)
+      audio_pkts[1].data.should eq(audio_frame_2)
+      audio_pkts[1].pts.should eq(92_160_i64)
+    end
+
+    it "wraps 30-bit arrival timestamp cleanly past 2^30 ticks while keeping copy_permission_indicator = 0" do
+      io = IO::Memory.new
+      writer = Kino::TS::Writer.new(io, m2ts: true)
+      v_pid = writer.add_track(Kino::TS::StreamType::H264)
+
+      # 39s = 3_510_000 * 300 = 1_053_000_000 (< 2^30 = 1_073_741_824)
+      # 41s = 3_690_000 * 300 = 1_107_000_000 (> 2^30, wraps modulo 2^30)
+      writer.write_packet(v_pid, "before-wrap".to_slice, pts: 3_510_000_i64, keyframe: true)
+      writer.write_packet(v_pid, "after-wrap".to_slice, pts: 3_690_000_i64)
+      writer.flush
+
+      raw = io.to_slice
+      (raw.size % 192).should eq(0)
+      (raw.size // 192).times do |k|
+        raw[k * 192 + 4].should eq(0x47_u8)
+        tp_extra = IO::ByteFormat::BigEndian.decode(UInt32, raw[k * 192, 4])
+        (tp_extra >> 30).should eq(0_u32)
+      end
+
+      last_hdr = IO::ByteFormat::BigEndian.decode(UInt32, raw[raw.size - 192, 4])
+      last_hdr.should eq((3_690_000_i64 * 300_i64 & 0x3FFF_FFFF_i64).to_u32)
+
+      io.rewind
+      reader = Kino::TS::Reader.new(io)
+      reader.m2ts?.should be_true
+      packets = [] of Kino::TS::Packet
+      reader.each_packet { |p| packets << p }
+      packets.map { |p| String.new(p.data) }.should eq(["before-wrap", "after-wrap"])
+    end
+
+    it "detects M2TS even when TP_extra_header contains 0x47 bytes" do
+      io = IO::Memory.new
+      writer = Kino::TS::Writer.new(io, m2ts: true)
+      v_pid = writer.add_track(Kino::TS::StreamType::H264)
+
+      # 15_520 * 300 = 4_656_000 = 0x0047_0B80 -> byte 1 of TP_extra_header is 0x47
+      3.times do |i|
+        writer.write_packet(v_pid, "pkt-#{i}".to_slice, pts: 15_520_i64 + i.to_i64, keyframe: i == 0)
+      end
+      writer.flush
+
+      raw = io.to_slice
+      raw[1].should eq(0x47_u8)
+      raw[4].should eq(0x47_u8)
+
+      io.rewind
+      reader = Kino::TS::Reader.new(io)
+      reader.m2ts?.should be_true
+      reader.packet_size.should eq(192)
+      packets = [] of Kino::TS::Packet
+      reader.each_packet { |p| packets << p }
+      packets.map { |p| String.new(p.data) }.should eq(["pkt-0", "pkt-1", "pkt-2"])
+    end
+  end
+
   describe "FFmpeg / FFprobe integration" do
-    ffmpeg = "/opt/homebrew/bin/ffmpeg"
-    ffprobe = "/opt/homebrew/bin/ffprobe"
+    ffmpeg = Process.find_executable("ffmpeg")
+    ffprobe = Process.find_executable("ffprobe")
 
     it "demuxes a real H.264 + AAC .ts file generated by ffmpeg and remuxes a valid .ts readable by ffprobe" do
-      next unless File::Info.executable?(ffmpeg) && File::Info.executable?(ffprobe)
+      next unless ffmpeg && ffprobe
 
       tmp_dir = File.tempname("kino_ts_spec")
       Dir.mkdir_p(tmp_dir)
@@ -423,6 +572,142 @@ describe Kino::TS do
 
         audio_stream = streams.find { |s| s["codec_type"].as_s == "audio" }.not_nil!
         audio_stream["sample_rate"].as_s.should eq("48000")
+      ensure
+        FileUtils.rm_rf(tmp_dir)
+      end
+    end
+
+    it "muxes a valid 192-byte .m2ts file readable by Kino::TS::Reader, ffprobe, and ffmpeg" do
+      next unless ffprobe && ffmpeg
+
+      tmp_dir = File.tempname("kino_m2ts_spec")
+      Dir.mkdir_p(tmp_dir)
+      begin
+        src_ts = File.join(tmp_dir, "source.ts")
+        remux_m2ts = File.join(tmp_dir, "remux.m2ts")
+
+        status = Process.run(
+          ffmpeg,
+          [
+            "-y", "-hide_banner", "-loglevel", "error",
+            "-f", "lavfi", "-i", "testsrc=duration=2:size=160x120:rate=25",
+            "-f", "lavfi", "-i", "sine=frequency=440:duration=2:sample_rate=48000",
+            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-g", "25", "-bf", "0",
+            "-c:a", "aac", "-b:a", "64k",
+            "-f", "mpegts", src_ts,
+          ]
+        )
+        status.success?.should be_true
+
+        # 1. Demux source packets with Kino::TS::Reader
+        video_packets = [] of Kino::TS::Packet
+        audio_packets = [] of Kino::TS::Packet
+
+        File.open(src_ts, "rb") do |file|
+          reader = Kino::TS::Reader.new(file)
+          v_track = reader.first_video_track.not_nil!
+          a_track = reader.first_audio_track.not_nil!
+
+          reader.each_packet do |pkt|
+            if pkt.pid == v_track.pid
+              video_packets << pkt
+            elsif pkt.pid == a_track.pid
+              audio_packets << pkt
+            end
+          end
+        end
+
+        # 2. Remux to 192-byte M2TS with Kino::TS::Writer(m2ts: true)
+        File.open(remux_m2ts, "wb") do |out_io|
+          writer = Kino::TS::Writer.new(out_io, m2ts: true)
+          writer.m2ts?.should be_true
+          out_v_pid = writer.add_track(Kino::TS::StreamType::H264)
+          out_a_pid = writer.add_track(Kino::TS::StreamType::AAC, language: "eng")
+
+          all_packets = (video_packets + audio_packets).sort_by(&.dts)
+          all_packets.each do |pkt|
+            target_pid = pkt.codec == "h264" ? out_v_pid : out_a_pid
+            writer.write_packet(
+              target_pid,
+              pkt.data,
+              pts: pkt.pts,
+              dts: pkt.dts,
+              keyframe: pkt.keyframe?,
+            )
+          end
+          writer.flush
+        end
+
+        # 3. Verify 192-byte framing and sync byte at 4 + 192 * k
+        raw = File.read(remux_m2ts).to_slice
+        (raw.size % 192).should eq(0)
+        (raw.size // 192).times do |k|
+          raw[4 + 192 * k].should eq(0x47_u8)
+          tp_extra = IO::ByteFormat::BigEndian.decode(UInt32, raw[192 * k, 4])
+          (tp_extra >> 30).should eq(0_u32)
+        end
+
+        # 4. Round-trip through Kino::TS::Reader
+        File.open(remux_m2ts, "rb") do |file|
+          reader = Kino::TS::Reader.new(file)
+          reader.m2ts?.should be_true
+          reader.packet_size.should eq(192)
+          reader.video_tracks.size.should eq(1)
+          reader.audio_tracks.size.should eq(1)
+
+          rt_video = [] of Kino::TS::Packet
+          rt_audio = [] of Kino::TS::Packet
+          v_pid = reader.first_video_track.not_nil!.pid
+          a_pid = reader.first_audio_track.not_nil!.pid
+
+          reader.each_packet do |pkt|
+            if pkt.pid == v_pid
+              rt_video << pkt
+            elsif pkt.pid == a_pid
+              rt_audio << pkt
+            end
+          end
+
+          rt_video.size.should eq(video_packets.size)
+          rt_audio.size.should eq(audio_packets.size)
+          rt_video.first.data.should eq(video_packets.first.data)
+          rt_audio.first.data.should eq(audio_packets.first.data)
+        end
+
+        # 5. Probe with ffprobe
+        stdout = IO::Memory.new
+        stderr = IO::Memory.new
+        probe = Process.run(
+          ffprobe,
+          ["-v", "error", "-print_format", "json", "-show_format", "-show_streams", remux_m2ts],
+          output: stdout,
+          error: stderr,
+        )
+        probe.success?.should be_true, "ffprobe failed: #{stderr}"
+
+        json = JSON.parse(stdout.to_s)
+        json["format"]["format_name"].as_s.should eq("mpegts")
+
+        streams = json["streams"].as_a
+        streams.size.should eq(2)
+        streams.map { |s| s["codec_name"].as_s }.sort.should eq(["aac", "h264"])
+
+        video_stream = streams.find { |s| s["codec_type"].as_s == "video" }.not_nil!
+        video_stream["width"].as_i.should eq(160)
+        video_stream["height"].as_i.should eq(120)
+
+        audio_stream = streams.find { |s| s["codec_type"].as_s == "audio" }.not_nil!
+        audio_stream["sample_rate"].as_s.should eq("48000")
+
+        # 6. Demux & decode cleanly with ffmpeg -v error -i <remux_m2ts> -f null -
+        dec_stderr = IO::Memory.new
+        decode = Process.run(
+          ffmpeg,
+          ["-v", "error", "-i", remux_m2ts, "-f", "null", "-"],
+          error: dec_stderr,
+        )
+        decode.success?.should be_true, "ffmpeg decode failed: #{dec_stderr}"
+        dec_stderr.to_s.should be_empty
       ensure
         FileUtils.rm_rf(tmp_dir)
       end

@@ -1,12 +1,16 @@
 module Kino::TS
-  # Pure-Crystal MPEG-TS (188-byte) container muxer writing to any Crystal `IO`.
+  # Pure-Crystal MPEG-TS (188-byte) and M2TS (192-byte Blu-ray BDAV) container
+  # muxer writing to any Crystal `IO`.
   class Writer
+    private M2TS_TIMESTAMP_STEP = 300_i64
+
     getter program_number : UInt16
     getter pmt_pid : UInt16
     getter transport_stream_id : UInt16
     getter tracks : Array(Track) = [] of Track
     property pcr_pid : UInt16? = nil
     getter packets_written : Int64 = 0_i64
+    getter? m2ts : Bool
 
     @io : IO
     @pat_pmt_interval : Int32
@@ -15,6 +19,8 @@ module Kino::TS
     @continuity_counters = {} of UInt16 => UInt8
     @psi_written : Bool = false
     @packets_since_psi : Int32 = 0
+    @arrival_timestamp : Int64? = nil
+    @m2ts_buf = Bytes.new(M2TS_PACKET_SIZE)
 
     def initialize(
       @io : IO,
@@ -22,7 +28,12 @@ module Kino::TS
       @pmt_pid : UInt16 = 0x1000_u16,
       @transport_stream_id : UInt16 = 1_u16,
       @pat_pmt_interval : Int32 = 200,
+      @m2ts : Bool = false,
     )
+    end
+
+    def packet_size : Int32
+      @m2ts ? M2TS_PACKET_SIZE : PACKET_SIZE
     end
 
     # Registers an elementary stream track and returns its assigned PID.
@@ -61,21 +72,12 @@ module Kino::TS
 
     # Writes PAT and PMT PSI packets immediately.
     def write_pat_pmt : Nil
-      raise Error.new("Cannot write PAT/PMT without at least one track") if @tracks.empty?
-
-      pcr_pid = @pcr_pid || @tracks.first.pid
-      pat_section = PSI.encode_pat(@transport_stream_id, {@program_number => @pmt_pid})
-      pmt_section = PSI.encode_pmt(@program_number, pcr_pid, @tracks)
-
-      write_psi_section(PAT_PID, pat_section)
-      write_psi_section(@pmt_pid, pmt_section)
-
-      @psi_written = true
-      @packets_since_psi = 0
+      write_pat_pmt_internal(nil)
     end
 
     # Packetizes an elementary stream payload into a PES packet and writes
-    # 188-byte MPEG-TS packets to the underlying `IO`.
+    # 188-byte MPEG-TS (or 192-byte M2TS when `m2ts: true`) packets to the
+    # underlying `IO`.
     def write_packet(
       pid : UInt16,
       data : Bytes,
@@ -86,8 +88,23 @@ module Kino::TS
       track = @tracks_by_pid[pid]?
       raise Error.new("Unknown track PID: 0x#{pid.to_s(16)}") unless track
 
+      base_ts = if dts && dts >= 0
+                  dts
+                elsif pts >= 0
+                  pts
+                else
+                  nil
+                end
+
+      pcr_value : Int64? = nil
+      if pid == @pcr_pid
+        pcr_value = ((base_ts || 0_i64) & PTS_MASK) * 300_i64
+      end
+
+      arrival_ts = pcr_value || (base_ts ? (base_ts & PTS_MASK) * 300_i64 : nil)
+
       if !@psi_written || (@pat_pmt_interval > 0 && @packets_since_psi >= @pat_pmt_interval)
-        write_pat_pmt
+        write_pat_pmt_internal(arrival_ts)
       end
 
       stream_id = StreamType.default_stream_id(track.stream_type)
@@ -99,17 +116,25 @@ module Kino::TS
         unbounded: track.video?,
       )
 
-      pcr_value : Int64? = nil
-      if pid == @pcr_pid
-        base_ts = dts || (pts >= 0 ? pts : 0_i64)
-        pcr_value = (base_ts & PTS_MASK) * 300_i64
-      end
-
-      write_pes_packets(pid, pes_header, data, keyframe, pcr_value)
+      write_pes_packets(pid, pes_header, data, keyframe, pcr_value, arrival_ts)
     end
 
     def flush : Nil
       @io.flush
+    end
+
+    private def write_pat_pmt_internal(timestamp_27mhz : Int64?) : Nil
+      raise Error.new("Cannot write PAT/PMT without at least one track") if @tracks.empty?
+
+      pcr_pid = @pcr_pid || @tracks.first.pid
+      pat_section = PSI.encode_pat(@transport_stream_id, {@program_number => @pmt_pid})
+      pmt_section = PSI.encode_pmt(@program_number, pcr_pid, @tracks)
+
+      write_psi_section(PAT_PID, pat_section, timestamp_27mhz)
+      write_psi_section(@pmt_pid, pmt_section, nil)
+
+      @psi_written = true
+      @packets_since_psi = 0
     end
 
     private def allocate_pid : UInt16
@@ -127,11 +152,41 @@ module Kino::TS
       cc
     end
 
-    private def write_psi_section(pid : UInt16, section : Bytes) : Nil
+    private def emit_ts_packet(pkt : Bytes, timestamp_27mhz : Int64? = nil) : Nil
+      if @m2ts
+        ts = next_arrival_timestamp(timestamp_27mhz)
+        # 4-byte TP_extra_header: 2-bit copy_permission_indicator (0) + 30-bit arrival_time_stamp (27 MHz)
+        tp_extra_header = (ts & M2TS_TIMESTAMP_MASK).to_u32
+        IO::ByteFormat::BigEndian.encode(tp_extra_header, @m2ts_buf[0, 4])
+        pkt.copy_to(@m2ts_buf + 4)
+        @io.write(@m2ts_buf)
+      else
+        @io.write(pkt)
+      end
+      @packets_written += 1
+      @packets_since_psi += 1
+    end
+
+    private def next_arrival_timestamp(target_27mhz : Int64?) : Int64
+      ts = if prev = @arrival_timestamp
+             if target_27mhz && target_27mhz > prev
+               target_27mhz
+             else
+               prev + M2TS_TIMESTAMP_STEP
+             end
+           else
+             (target_27mhz && target_27mhz >= 0_i64) ? target_27mhz : 0_i64
+           end
+      @arrival_timestamp = ts
+      ts
+    end
+
+    private def write_psi_section(pid : UInt16, section : Bytes, timestamp_27mhz : Int64? = nil) : Nil
       offset = 0
       first = true
 
       while offset < section.size
+        pkt_ts = first ? timestamp_27mhz : nil
         pkt = Bytes.new(PACKET_SIZE, 0xFF_u8)
         pkt[0] = SYNC_BYTE
         pkt[1] = ((first ? 0x40_u8 : 0x00_u8) | ((pid >> 8) & 0x1F_u16).to_u8)
@@ -150,9 +205,7 @@ module Kino::TS
         section[offset, chunk].copy_to(pkt + pos)
         offset += chunk
 
-        @io.write(pkt)
-        @packets_written += 1
-        @packets_since_psi += 1
+        emit_ts_packet(pkt, pkt_ts)
       end
     end
 
@@ -162,6 +215,7 @@ module Kino::TS
       data : Bytes,
       keyframe : Bool,
       pcr : Int64?,
+      arrival_ts : Int64?,
     ) : Nil
       total_size = pes_header.size + data.size
       offset = 0
@@ -171,6 +225,7 @@ module Kino::TS
         remaining = total_size - offset
         break if remaining == 0 && !first
 
+        pkt_ts = first ? arrival_ts : nil
         pkt = Bytes.new(PACKET_SIZE, 0xFF_u8)
         pkt[0] = SYNC_BYTE
         pkt[1] = ((first ? 0x40_u8 : 0x00_u8) | ((pid >> 8) & 0x1F_u16).to_u8)
@@ -237,9 +292,7 @@ module Kino::TS
         offset += payload_len
         first = false
 
-        @io.write(pkt)
-        @packets_written += 1
-        @packets_since_psi += 1
+        emit_ts_packet(pkt, pkt_ts)
 
         break if offset >= total_size
       end

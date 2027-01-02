@@ -3,7 +3,7 @@
 Pure-Crystal MPEG-TS (ISO/IEC 13818-1) container demuxer and muxer operating on any Crystal `IO`.
 
 - **Demux (`Kino::TS::Reader`):** Syncs on 188-byte MPEG-TS and 192-byte M2TS (Blu-ray) streams, parses PAT/PMT PSI tables with CRC-32/MPEG-2 validation and descriptors (including ISO 639 language and DVB/AC-3 descriptors), reassembles PES packets with 33-bit PTS/DTS timestamps, and supports PTS-based seeking on seekable `IO`s.
-- **Mux (`Kino::TS::Writer`):** Writes valid 188-byte MPEG-TS streams with periodic PAT/PMT tables (CRC-32/MPEG-2), PES packetization with 33-bit PTS/DTS, continuity counters, adaptation field stuffing, `random_access_indicator` on keyframes, and PCR insertion on the PCR PID.
+- **Mux (`Kino::TS::Writer`):** Writes valid 188-byte MPEG-TS and 192-byte M2TS (Blu-ray BDAV, `m2ts: true`) streams with periodic PAT/PMT tables (CRC-32/MPEG-2), PES packetization with 33-bit PTS/DTS, continuity counters, adaptation field stuffing, `random_access_indicator` on keyframes, and PCR insertion on the PCR PID.
 
 ## Usage
 

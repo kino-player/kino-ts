@@ -212,16 +212,10 @@ module Kino::TS
         return
       end
 
-      if idx = find_sync_stride(slice, M2TS_PACKET_SIZE, 3)
+      if idx = find_sync_stride(slice, M2TS_PACKET_SIZE, 3, min_offset: 4)
         @packet_size = M2TS_PACKET_SIZE
         @sync_offset = 4
-        # If the first sync byte is at >= 4, the 192-byte M2TS packet begins 4 bytes earlier.
-        start_idx = idx >= 4 ? idx - 4 : idx
-        if idx < 4
-          @sync_offset = 0
-          @packet_size = PACKET_SIZE
-        end
-        advance_buffer(start_idx)
+        advance_buffer(idx - 4)
         return
       end
 
@@ -233,13 +227,11 @@ module Kino::TS
         return
       end
 
-      if idx = find_sync_stride(slice, M2TS_PACKET_SIZE, 2)
-        if idx >= 4
-          @packet_size = M2TS_PACKET_SIZE
-          @sync_offset = 4
-          advance_buffer(idx - 4)
-          return
-        end
+      if idx = find_sync_stride(slice, M2TS_PACKET_SIZE, 2, min_offset: 4)
+        @packet_size = M2TS_PACKET_SIZE
+        @sync_offset = 4
+        advance_buffer(idx - 4)
+        return
       end
 
       # Single-packet fallback.
@@ -253,11 +245,11 @@ module Kino::TS
       end
     end
 
-    private def find_sync_stride(slice : Bytes, stride : Int32, count : Int32) : Int32?
+    private def find_sync_stride(slice : Bytes, stride : Int32, count : Int32, min_offset : Int32 = 0) : Int32?
       limit = slice.size - stride * (count - 1)
-      return nil if limit <= 0
+      return nil if limit <= min_offset
 
-      (0...limit).each do |i|
+      (min_offset...limit).each do |i|
         next unless slice[i] == SYNC_BYTE
         matched = true
         (1...count).each do |k|

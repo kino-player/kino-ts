@@ -1,13 +1,14 @@
 module Kino::TS
-  PACKET_SIZE      =               188
-  M2TS_PACKET_SIZE =               192
-  SYNC_BYTE        =           0x47_u8
-  PAT_PID          =        0x0000_u16
-  NULL_PID         =        0x1FFF_u16
-  CLOCK_RATE       =        90_000_i64
-  PCR_CLOCK_RATE   =    27_000_000_i64
-  PTS_MASK         = 0x1_FFFF_FFFF_i64
-  NO_PTS           =            -1_i64
+  PACKET_SIZE         =               188
+  M2TS_PACKET_SIZE    =               192
+  SYNC_BYTE           =           0x47_u8
+  PAT_PID             =        0x0000_u16
+  NULL_PID            =        0x1FFF_u16
+  CLOCK_RATE          =        90_000_i64
+  PCR_CLOCK_RATE      =    27_000_000_i64
+  PTS_MASK            = 0x1_FFFF_FFFF_i64
+  M2TS_TIMESTAMP_MASK =   0x3FFF_FFFF_i64
+  NO_PTS              =            -1_i64
 
   module TableID
     PAT = 0x00_u8
