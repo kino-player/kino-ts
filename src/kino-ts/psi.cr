@@ -237,6 +237,9 @@ module Kino::TS
             when "DTS1", "DTS2", "DTS3"
               codec = "dts"
               media_type = MediaType::Audio
+            when "mlpa"
+              codec = "truehd"
+              media_type = MediaType::Audio
             when "HEVC"
               codec = "hevc"
               media_type = MediaType::Video

@@ -29,6 +29,9 @@ module Kino::TS
     CAVS         = 0x42_u8
     AC3          = 0x81_u8
     DTS          = 0x82_u8
+    TRUEHD       = 0x83_u8
+    EAC3_BDMV    = 0x84_u8
+    DTS_HD_HRA   = 0x85_u8
     SCTE35       = 0x86_u8
     EAC3         = 0x87_u8
     PGS          = 0x90_u8
@@ -50,6 +53,9 @@ module Kino::TS
       when CAVS         then "cavs"
       when AC3          then "ac3"
       when DTS          then "dts"
+      when TRUEHD       then "truehd"
+      when EAC3_BDMV    then "eac3"
+      when DTS_HD_HRA   then "dts"
       when SCTE35       then "scte35"
       when EAC3         then "eac3"
       when PGS          then "pgs"
@@ -63,7 +69,7 @@ module Kino::TS
       case stream_type
       when MPEG1_VIDEO, MPEG2_VIDEO, MPEG4_VIDEO, H264, HEVC, CAVS, DIRAC, VC1
         MediaType::Video
-      when MPEG1_AUDIO, MPEG2_AUDIO, AAC, AAC_LATM, AC3, DTS, EAC3
+      when MPEG1_AUDIO, MPEG2_AUDIO, AAC, AAC_LATM, AC3, DTS, TRUEHD, EAC3_BDMV, DTS_HD_HRA, EAC3
         MediaType::Audio
       when PGS
         MediaType::Subtitle

@@ -428,4 +428,41 @@ describe Kino::TS do
       end
     end
   end
+
+  describe "TrueHD stream type and registration descriptor" do
+    it "recognizes BDMV TrueHD stream_type 0x83 as audio codec truehd" do
+      io = IO::Memory.new
+      writer = Kino::TS::Writer.new(io)
+      pid = writer.add_track(Kino::TS::StreamType::TRUEHD)
+      payload = Bytes[0x00, 0x10, 0x00, 0x00, 0xF8, 0x72, 0x6F, 0xBA]
+      writer.write_packet(pid, payload, pts: 0_i64)
+      writer.flush
+
+      io.rewind
+      reader = Kino::TS::Reader.new(io)
+      reader.audio_tracks.size.should eq(1)
+      track = reader.first_audio_track.not_nil!
+      track.stream_type.should eq(Kino::TS::StreamType::TRUEHD)
+      track.codec.should eq("truehd")
+      track.media_type.should eq(Kino::TS::MediaType::Audio)
+      pkt = reader.read_packet.not_nil!
+      pkt.data.should eq(payload)
+    end
+
+    it "recognizes PRIVATE_DATA with 'mlpa' registration descriptor as truehd" do
+      desc = Kino::TS::Descriptor.new(Kino::TS::DescriptorTag::REGISTRATION, "mlpa".to_slice)
+      track = Kino::TS::Track.new(
+        pid: 0x0100_u16,
+        stream_type: Kino::TS::StreamType::PRIVATE_DATA,
+        codec: "private",
+        media_type: Kino::TS::MediaType::Data,
+        descriptors: [desc],
+      )
+      pmt_bytes = Kino::TS::PSI.encode_pmt(1_u16, 0x0100_u16, [track])
+      pmt = Kino::TS::PSI.parse_pmt(pmt_bytes)
+      pmt.tracks.size.should eq(1)
+      pmt.tracks.first.codec.should eq("truehd")
+      pmt.tracks.first.media_type.should eq(Kino::TS::MediaType::Audio)
+    end
+  end
 end
